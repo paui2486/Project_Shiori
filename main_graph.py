@@ -31,6 +31,17 @@ if not os.getenv("openroute_KEY") and not os.getenv("OPENROUTER_API_KEY"):
 # 評審委員會共識門檻：低於此分數直接走拒絕路徑，不進入生成節點
 CONSENSUS_THRESHOLD = 0.6
 
+# --- CRAG (Corrective RAG) 本地檢索品質評級門檻 ---
+# 以本地候選書的最高相關分數 max_score 判定評級：
+#   max_score >= CRAG_UPPER          → CORRECT   (僅用本地，不呼叫 Brave)
+#   CRAG_LOWER <= max_score < UPPER  → AMBIGUOUS (本地精煉結果 + Web 補強)
+#   max_score <  CRAG_LOWER          → INCORRECT (捨棄本地，改用 Web)
+CRAG_UPPER = 0.7
+CRAG_LOWER = 0.3
+CRAG_DOC_KEEP = 0.5          # Knowledge Refinement：單書分數 >= 此值才保留於 context
+CRAG_GRADER_TIMEOUT = 15.0   # 評分器硬性逾時 (秒)
+GRADE_CORRECT, GRADE_AMBIGUOUS, GRADE_INCORRECT = "correct", "ambiguous", "incorrect"
+
 # --- 以下開始是 AI 輕小說進化管理系統 ---
 
 print("🚀 運行架構: 全雲端 API 混合專家模型 (無須本命顯卡)")
@@ -146,15 +157,20 @@ def normalize_book_title(title: str) -> str:
 
     # 2. 剝除外層成對包裹之書名號或引號
     enclosing_pairs = [("《", "》"), ("〈", "〉"), ("「", "」"), ("『", "』"), ("【", "】"), ("（", "）"), ("(", ")"), ("[", "]")]
-    changed = True
-    while changed:
-        changed = False
-        t = t.strip()
-        for left, right in enclosing_pairs:
-            if t.startswith(left) and t.endswith(right):
-                t = t[len(left):-len(right)].strip()
-                changed = True
-                break
+
+    def _unwrap(text: str) -> str:
+        changed = True
+        while changed:
+            changed = False
+            text = text.strip()
+            for left, right in enclosing_pairs:
+                if text.startswith(left) and text.endswith(right):
+                    text = text[len(left):-len(right)].strip()
+                    changed = True
+                    break
+        return text
+
+    t = _unwrap(t)
 
     # 3. 清除結尾的括號備註（含英文/中文括號、方括號、中括號）
     t = re.sub(r"\s*[\(（【\[][^\(\)（）【】\[\]]+[\)）】\]]\s*$", "", t)
@@ -167,6 +183,9 @@ def normalize_book_title(title: str) -> str:
 
     # 6. 若清除版本後綴後又露出了結尾括號備註，重複清理一次
     t = re.sub(r"\s*[\(（【\[][^\(\)（）【】\[\]]+[\)）】\]]\s*$", "", t)
+
+    # 6.5 後綴清除後才露出的外層書名號 (如 '《無職轉生》(文庫版) 第1卷' → '《無職轉生》')，再剝除一次
+    t = _unwrap(t)
 
     # 7. 多餘空格收斂（連續空格縮減為單一空格），但絕不依空白截斷中英文詞彙！
     t = re.sub(r"\s+", " ", t).strip()
@@ -230,6 +249,14 @@ class EvaluatorScore(BaseModel):
     score: float = Field(description="評分 (0.0 到 1.0 之間)")
     reason: str = Field(description="打分理由 (請簡短扼要，不超過 50 字)")
 
+class DocGrade(BaseModel):
+    title: str = Field(description="候選書名 (必須與候選資料中的 title 完全一致)")
+    score: float = Field(description="該書與使用者需求的相關度 (0.0 到 1.0 之間)")
+    reason: str = Field(description="評分理由 (不超過 30 字)")
+
+class LocalGrades(BaseModel):
+    grades: List[DocGrade] = Field(description="每一本候選書的相關度評分")
+
 # --- [STEP 4A] LangGraph State 定義 ---
 class RAGState(TypedDict):
     """
@@ -248,10 +275,17 @@ class RAGState(TypedDict):
     local_context: str
     web_context: str
     local_seen: set  # 紀錄本地已找到書名，供後續查重或決定是否需要聯網
-    
+
+    # [CRAG 評級層] 本地檢索品質評分結果，決定是否觸發 Web Search
+    local_grade: str           # "correct" | "ambiguous" | "incorrect"
+    local_grade_score: float   # 本地候選書最高相關分數 (max_score)
+    local_grade_reason: str
+    web_used: bool             # 最終 context 是否包含 Web 資料 (決定是否觸發學習回填)
+    local_records: Dict[str, str]  # 書名 → 本地完整紀錄字串，供評分器精煉 context 使用
+
     # [整合層] 合併檢索結果後，供評審委員會審核的最終參考資料
     context_str: str
-    source_tag: str  # 標示資料來源，例如：【本地知識庫】或【聯網學習模式】
+    source_tag: str  # 標示資料來源：【本地知識庫】/【混合模式】/【聯網學習模式】
     
     # [評審層] 混合專家模型 (MoE) 委員會的防呆打分結果
     eval_astraea_score: float  # 事實與幻覺審核 (Gemini)
@@ -384,6 +418,19 @@ class LangGraphRAG:
         conn.close()
         return records
 
+    def get_local_db_records_map(self, titles) -> Dict[str, str]:
+        """與 get_local_db_records 相同，但回傳 {書名: 紀錄字串}，供 CRAG 評分後依書名精煉 context。"""
+        conn = sqlite3.connect(self.db_path)
+        c = conn.cursor()
+        records = {}
+        for t in titles:
+            c.execute("SELECT title, genre, summary, tags FROM novels WHERE title = ?", (t,))
+            row = c.fetchone()
+            if row:
+                records[row[0]] = str({"title": row[0], "genre": row[1], "summary": row[2], "tags": row[3]})
+        conn.close()
+        return records
+
     def _learn_and_store(self, books: List[RecommendedBook]):
         """
         [自主演化機制]
@@ -431,7 +478,11 @@ class LangGraphRAG:
             print(f"--- [LOG] Plan 分析失敗或逾時 ({e})，使用 Fallback 計畫 ---")
             # 發生解析錯誤時的 Fallback 機制
             plan = {"normalized_query": state["user_input"], "potential_titles": [], "search_query_web": state["user_input"]}
-        return {"plan": plan, "recommendations": [], "local_context": "", "web_context": "", "local_seen": set()}
+        return {
+            "plan": plan, "recommendations": [], "local_context": "", "web_context": "",
+            "local_seen": set(), "local_records": {},
+            "local_grade": "", "local_grade_score": 0.0, "local_grade_reason": "", "web_used": False,
+        }
 
     def node_local_agent(self, state: RAGState):
         """
@@ -463,12 +514,15 @@ class LangGraphRAG:
         for doc in all_docs:
             seen.add(doc.metadata['title'])
             
+        records_map = {}
         if seen:
-            records = self.get_local_db_records(list(seen))
-            context_str = "\n".join(records)
+            records_map = self.get_local_db_records_map(list(seen))
+            context_str = "\n".join(records_map.values())
             print(f"--- [LOG] 本地 Agent 發現資料: {seen} ---")
-            
-        return {"local_context": context_str, "local_seen": seen}
+        else:
+            print("--- [LOG] 本地 Agent 未發現任何資料 ---")
+
+        return {"local_context": context_str, "local_seen": seen, "local_records": records_map}
 
     def node_web_agent(self, state: RAGState):
         """
@@ -485,48 +539,135 @@ class LangGraphRAG:
             
         return {"web_context": context_str}
 
+    def node_grade_local(self, state: RAGState):
+        """
+        [CRAG 評分節點] 本地檢索品質評分器 (Retrieval Evaluator)。
+        以一次批次 LLM 呼叫為每本本地候選書打相關度分數，依最高分決定評級：
+          - CORRECT   : 本地足以回答 → 不呼叫 Brave，節省配額
+          - AMBIGUOUS : 本地部分相關 → 保留精煉後本地資料並以 Web 補強
+          - INCORRECT : 本地不相關   → 捨棄本地，改用 Web
+        同時執行 Knowledge Refinement：剔除分數 < CRAG_DOC_KEEP 的雜訊候選。
+        評分器逾時或輸出異常時保守降級為 AMBIGUOUS（寧可多查一次網路，也不漏掉新書）。
+        """
+        print(f"🧪 [LOG] [Node: Grade Local] 進行 CRAG 本地檢索品質評級")
+        records = state.get("local_records") or {}
+
+        # 本地完全無結果：無需呼叫 LLM，直接判定 INCORRECT
+        if not records:
+            print("--- [LOG] 本地無候選資料，評級=INCORRECT (略過評分器 LLM 呼叫) ---")
+            return {"local_grade": GRADE_INCORRECT, "local_grade_score": 0.0,
+                    "local_grade_reason": "本地無候選資料", "local_context": ""}
+
+        parser = JsonOutputParser(pydantic_object=LocalGrades)
+        prompt = ChatPromptTemplate.from_template(
+            "你是輕小說檢索品質評分員，負責判斷「本地知識庫」檢索到的每一本候選書，與使用者需求的相關程度。\n"
+            "評分指引：\n"
+            "1. 候選書即為使用者指名的作品，或劇情/題材/設定高度吻合需求：0.8 ~ 1.0。\n"
+            "2. 部分元素相符（如題材類似但核心設定不同）：0.4 ~ 0.7。\n"
+            "3. 與需求無關，或需求本身與輕小說/ACG 無關：0.0 ~ 0.3。\n"
+            "4. 必須為每一本候選書各輸出一筆評分，title 須與候選資料中的 title 完全一致；理由 30 字以內。\n\n"
+            "使用者需求：{user_input}\n候選資料：\n{content}\n\n{format_instructions}"
+        ).partial(format_instructions=parser.get_format_instructions())
+
+        try:
+            res = invoke_with_timeout(
+                prompt | evaluator_llm | parser,
+                {"user_input": state["user_input"], "content": "\n".join(records.values())[:3000]},
+                timeout_seconds=CRAG_GRADER_TIMEOUT,
+            )
+            if isinstance(res, list):  # 容錯：LLM 直接回傳 list
+                res = {"grades": res}
+            if not isinstance(res, dict):
+                raise ValueError(f"評分器輸出格式錯誤: {type(res).__name__}")
+
+            doc_scores = {}
+            for g in res.get("grades") or []:
+                if not isinstance(g, dict):
+                    continue
+                title = str(g.get("title", "")).strip()
+                if title not in records:
+                    print(f"--- [LOG] 評分器回傳未知書名 '{title}'，忽略 ---")
+                    continue
+                try:
+                    score = min(max(float(g.get("score", 0.0)), 0.0), 1.0)  # clamp 至 [0, 1]
+                except (TypeError, ValueError):
+                    continue
+                doc_scores[title] = max(score, doc_scores.get(title, 0.0))
+
+            if not doc_scores:
+                raise ValueError("評分器未產出任何有效評分")
+        except Exception as e:
+            print(f"--- [LOG] 評分器失敗或逾時 ({str(e)[:80]})，保守降級為 AMBIGUOUS，保留全部本地資料 ---")
+            return {"local_grade": GRADE_AMBIGUOUS, "local_grade_score": 0.5,
+                    "local_grade_reason": f"評分器異常: {str(e)[:50]}",
+                    "local_context": "\n".join(records.values())}
+
+        max_score = max(doc_scores.values())
+        if max_score >= CRAG_UPPER:
+            grade = GRADE_CORRECT
+        elif max_score >= CRAG_LOWER:
+            grade = GRADE_AMBIGUOUS
+        else:
+            grade = GRADE_INCORRECT
+
+        kept = [t for t, sc in doc_scores.items() if sc >= CRAG_DOC_KEEP]
+        dropped = [t for t in records if t not in kept]
+        refined_context = "\n".join(records[t] for t in kept)
+        print(f"--- [LOG] 評級={grade.upper()} (max={max_score:.2f}) | 各書分數: {doc_scores} ---")
+        print(f"--- [LOG] Knowledge Refinement 保留: {kept} | 剔除: {dropped} ---")
+
+        return {"local_grade": grade, "local_grade_score": max_score,
+                "local_grade_reason": f"max={max_score:.2f}, 保留 {len(kept)}/{len(records)} 本",
+                "local_context": refined_context}
+
+    def route_after_grade(self, state: RAGState):
+        """
+        [條件路由] CRAG 評級決定是否觸發 Web Search。
+        CORRECT 直接進入整合節點，完全不呼叫 Brave；其餘評級交給 web_agent 補強或替代。
+        """
+        if state.get("local_grade") == GRADE_CORRECT:
+            return "merge_results"
+        return "web_agent"
+
     def node_merge_results(self, state: RAGState):
         """
-        [路由後合併節點] 整合來自 Local 與 Web 的資料。
-        會根據檢索結果決定採用哪一方的資訊：
-        1. 若使用者選擇強制聯網，則捨棄本地資料。
-        2. 若本地完全找不到書，則自動採用聯網資料（觸發邊緣推薦或學習機制）。
-        3. 否則優先使用本地確保過的高品質資料。
+        [整合節點] 依 CRAG 評級組合最終 context：
+        1. 強制聯網           → 僅 Web          【聯網學習模式】
+        2. CORRECT            → 精煉後本地      【本地知識庫】
+        3. AMBIGUOUS          → 本地 + Web      【混合模式】
+        4. INCORRECT / 其他   → 僅 Web          【聯網學習模式】
         """
-        print(f"🚀 [LOG] [Node: Merge Results] 整合並行檢索結果")
-        force_web = state["force_web_search"]
-        local_context = state["local_context"]
-        web_context = state["web_context"]
-        local_seen = state.get("local_seen", set())
-        
-        # 決定最終使用的 context
+        print(f"🚀 [LOG] [Node: Merge Results] 整合檢索結果")
+        force_web = state.get("force_web_search", False)
+        grade = state.get("local_grade", "")
+        local_context = state.get("local_context", "") or ""
+        web_context = state.get("web_context", "") or ""
+
         if force_web:
             print("--- [LOG] 決策: 因強制聯網，僅使用 Web Agent 的資料 ---")
-            final_context = web_context
-            source_tag = "【聯網學習模式】"
-        elif not local_seen:
-            print("--- [LOG] 決策: 本地無結果，使用 Web Agent 的資料 ---")
-            final_context = web_context
-            source_tag = "【聯網學習模式】"
+            final_context, source_tag, web_used = web_context, "【聯網學習模式】", True
+        elif grade == GRADE_CORRECT:
+            print("--- [LOG] 決策: CRAG=CORRECT，僅使用精煉後本地資料 (未呼叫 Brave) ---")
+            final_context, source_tag, web_used = local_context, "【本地知識庫】", False
+        elif grade == GRADE_AMBIGUOUS and local_context:
+            print("--- [LOG] 決策: CRAG=AMBIGUOUS，融合本地與 Web 資料 ---")
+            final_context = f"[本地知識庫資料]\n{local_context}\n\n[聯網搜尋資料]\n{web_context}"
+            source_tag, web_used = "【混合模式】", True
         else:
-            print("--- [LOG] 決策: 使用 Local Agent 的資料 ---")
-            final_context = local_context
-            source_tag = "【本地知識庫】"
-            
-        return {"context_str": final_context, "source_tag": source_tag}
+            print(f"--- [LOG] 決策: CRAG={grade.upper() or 'N/A'}，使用 Web Agent 的資料 ---")
+            final_context, source_tag, web_used = web_context, "【聯網學習模式】", True
+
+        return {"context_str": final_context, "source_tag": source_tag, "web_used": web_used}
 
     def route_after_plan(self, state: RAGState):
         """
-        [條件路由 (Conditional Edge)] 決定從計畫節點後，任務該發給誰。
-        回傳的字串列表對應到負責處理下一步的 Agent 節點名稱。
-        這種設計讓系統可以實現「並發 (Concurrency)」或「分流」。
+        [條件路由] 計畫節點後的分流。
+        CRAG 模式下不再並行呼叫 Web：一般查詢先走本地檢索，經評分器判定後才決定是否聯網；
+        強制聯網則直接走 web_agent。
         """
         if state["force_web_search"]:
-            # 如果強制聯網，只呼叫 web_agent 來節省時間 (或者也可以全叫，這裡示範只叫 Web)
-            return ["web_agent"]
-        else:
-            # 正常情況：兵分兩路同時發送給 Local 和 Web Agent 進行探索
-            return ["local_agent", "web_agent"]
+            return "web_agent"
+        return "local_agent"
 
     # --- [新增] 評審委員會節點們 (Mixture of Experts - MoE 架構) ---
     def node_eval_astraea(self, state: RAGState):
@@ -724,8 +865,13 @@ class LangGraphRAG:
         source_tag = state["source_tag"]
         recommendations = state["recommendations"]
         
-        if recommendations and source_tag == "【聯網學習模式】":
-            count = self._learn_and_store([RecommendedBook(**b) for b in recommendations])
+        # 只要最終 context 含 Web 資料 (聯網/混合模式) 即觸發學習；已存在本地的書會被主鍵擋下
+        if recommendations and state.get("web_used", False):
+            # 混合模式下推薦可能包含本地既有作品 (書名寫法略異)，先排除以免產生重複變體條目
+            local_norm = {normalize_book_title(t) for t in (state.get("local_records") or {})}
+            to_learn = [RecommendedBook(**b) for b in recommendations
+                        if normalize_book_title(b["title"]) not in local_norm]
+            count = self._learn_and_store(to_learn) if to_learn else 0
             if count > 0: source_tag += f" (已習得 {count} 本新書)"
             
         if recommendations:
@@ -744,12 +890,13 @@ class LangGraphRAG:
     def _build_graph(self):
         """
         [核心神經中樞] 編譯並宣告 LangGraph 狀態機的所有節點 (Nodes) 與邊界 (Edges)。
-        定義了整個系統的工作流：計畫 -> (並行檢索) -> 整合 -> (並行審核) -> 裁決 -> 生成 -> 學習。
+        定義了整個系統的工作流：計畫 -> 本地檢索 -> CRAG 評級 -> (視需要聯網) -> 整合 -> (並行審核) -> 裁決 -> 生成 -> 學習。
         """
         builder = StateGraph(RAGState)
         builder.add_node("plan", self.node_plan)
         builder.add_node("local_agent", self.node_local_agent)
         builder.add_node("web_agent", self.node_web_agent)
+        builder.add_node("grade_local", self.node_grade_local)
         builder.add_node("merge_results", self.node_merge_results)
         
         # [新增] 評審委員會與隊長裁決
@@ -765,15 +912,20 @@ class LangGraphRAG:
         # 1. 起點 -> Plan
         builder.add_edge(START, "plan")
         
-        # 2. Plan -> [並行分發 Parallel Distribution] -> Local Agent & Web Agent
+        # 2. Plan -> [條件路由] 一般查詢走 Local Agent；強制聯網直接走 Web Agent
         builder.add_conditional_edges(
             "plan", 
             self.route_after_plan, 
             ["local_agent", "web_agent"]
         )
         
-        # 3. Agents -> Merge
-        builder.add_edge("local_agent", "merge_results")
+        # 3. [CRAG] Local Agent -> 評分器 -> CORRECT 直達 Merge；AMBIGUOUS / INCORRECT 觸發 Web Agent
+        builder.add_edge("local_agent", "grade_local")
+        builder.add_conditional_edges(
+            "grade_local",
+            self.route_after_grade,
+            ["merge_results", "web_agent"]
+        )
         builder.add_edge("web_agent", "merge_results")
         
         # 4. Merge -> 評審委員會 (並行)

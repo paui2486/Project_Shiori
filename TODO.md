@@ -1,6 +1,6 @@
 # Project Shiori · 後續優化待辦清單 (TODO List)
 
-最後更新日期：2026 年 10 月 7 日  
+最後更新日期：2026 年 12 月 12 日  
 負責人：Paul  
 狀態說明：`[ ]` 待處理 ｜ `[-]` 進行中 ｜ `[x]` 已完成
 
@@ -22,11 +22,16 @@
 
 ## 🚀 中長期架構項目 (Medium Priority)
 
-### 3. [檢索策略] 本地與網路檢索結果融合邏輯重構（商業考量評估）
-- [ ] **問題現況**：目前 `merge_results` 策略為「本地有命中即以本地為主，不採用 Web 資料」，造成即使抓了 Web 資料也可能被丟棄。
-- [ ] **優化方案**：評估改採動態加權融合或 CRAG（Corrective RAG）模式：
-  - 先評審本地內容，若相關度不足再動態觸發 Web Search
-  - 兼顧節省 Brave 搜尋配額與提升新書命中率。
+### 3. [檢索策略] 本地與網路檢索結果融合邏輯重構（CRAG）✅
+- [x] **問題現況**：原 `merge_results` 策略為「本地有命中即以本地為主，不採用 Web 資料」，造成即使抓了 Web 資料也可能被丟棄。
+- [x] **優化方案**：改採 CRAG（Corrective RAG）模式（12 節點）：
+  - 新增 `grade_local` 評分器節點：一次批次 LLM 呼叫為本地候選書打分，`CORRECT (>=0.7)` 不呼叫 Brave、`AMBIGUOUS` 本地 + Web、`INCORRECT (<0.3)` 改用 Web
+  - Knowledge Refinement：單書分數 < 0.5 從 context 剔除
+  - 評分器逾時/異常保守降級為 AMBIGUOUS；本地無結果時不呼叫評分器 LLM
+  - 學習條件改為 `web_used`，混合模式下排除本地既有作品避免重複變體
+- [x] 離線測試 `tests/test_crag.py`（功能 + 錯誤處理）；`benchmark_rag.py` 新增 Brave 呼叫統計與 `crag` 類別
+- [x] 順帶修正 `normalize_book_title` 外層書名號在後綴清除後未剝除之 Bug（如 `《無職轉生》(文庫版) 第1卷`）
+- [ ] 以真實 API 執行 `python benchmark_rag.py`，對照 v2.0 基線確認 Brave 配額節省率、延遲與命中率，再微調 `CRAG_UPPER / CRAG_LOWER`
 
 ### 4. [基準評測] 建立自動化 Benchmark 與可量化監控腳本
 - [x] 設計包含 20 組不同題材/難度/長尾需求的測試 Query 集合（`benchmark_rag.py`：精確書名5／語意5／長尾3／應拒絕5／邊界2）
