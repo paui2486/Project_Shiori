@@ -7,7 +7,7 @@
 [![License](https://img.shields.io/badge/License-MIT-purple.svg)](#)
 
 > **Project Shiori** 是一套具備「自主演化學習能力」與「混合專家評審（MoE）防幻覺機制」的輕小說 RAG 智能推薦系統。  
-> 透過 **LangGraph 11 節點狀態機**，將模糊需求轉化為多路並行檢索，並經由異質多模型委員會打分裁決，確保推薦品質；新發現作品則自動萃取並回填知識庫，實現終身學習。
+> 透過 **LangGraph 12 節點狀態機**，以 **CRAG (Corrective RAG)** 先評估本地檢索品質再決定是否聯網，並經由異質多模型委員會打分裁決，確保推薦品質；新發現作品則自動萃取並回填知識庫，實現終身學習。
 
 ---
 
@@ -34,8 +34,9 @@
 
 傳統輕小說檢索經常面臨**讀者情境記憶模糊**、**靜態資料庫不及時**以及 **LLM 推薦幻覺**三大痛點。Project Shiori 提出對應架構：
 
-1. **🧠 自主演化學習迴圈 (Self-Evolution Loop)**：
-   - 當本地知識庫無法滿足查詢時，系統自動發動 Brave Search 聯網檢索。
+1. **🧠 自主演化學習迴圈 (Self-Evolution Loop) + CRAG 檢索校正**：
+   - 本地檢索後由 **CRAG 評分器** 為每本候選書打相關度分數：`CORRECT` 只用本地（不呼叫 Brave，節省配額）、`AMBIGUOUS` 本地精煉結果 + Web 補強、`INCORRECT` 改用 Web。
+   - 當本地知識庫無法滿足查詢時，系統才發動 Brave Search 聯網檢索。
    - LLM 自動萃取新小說標題與概要，經過「強固型書名清洗器」標準化後，**即時回填 SQLite 與 Chroma 向量庫**。下次相同或相似查詢即可由本地秒級召回。
 2. **🛡️ MoE 混合專家評審委員會 (防幻覺阻斷)**：
    - 檢索結果進入由 3 位專職評審（Astraea 真實性審查、Solon 邏輯一致性、Muse 使用者意圖吻合）組成的委員會並行打分。
@@ -50,39 +51,51 @@
 
 ## 二、系統架構與狀態機流轉
 
-系統核心為基於 **LangGraph** 構建的 11 節點非循環狀態機（DAG）：
+系統核心為基於 **LangGraph** 構建的 12 節點非循環狀態機（DAG）：
 
 ```mermaid
 flowchart TD
     START([START]) --> Plan[1. plan 需求意圖解析]
     
     Plan -->|標準查詢| LocalAgent[2. local_agent 本地檢索]
-    Plan -->|標準查詢| WebAgent[3. web_agent 聯網檢索]
-    Plan -->|強制聯網| WebAgent
+    Plan -->|強制聯網| WebAgent[4. web_agent 聯網檢索]
     
-    LocalAgent --> Merge[4. merge_results 結果融合]
+    LocalAgent --> Grade[3. grade_local CRAG 檢索品質評級]
+    Grade -->|CORRECT 不呼叫 Brave| Merge[5. merge_results 結果融合]
+    Grade -->|AMBIGUOUS / INCORRECT| WebAgent
     WebAgent --> Merge
     
     subgraph MoE 混合專家委員會
-        Merge --> EvalAstraea[5. eval_astraea 真實性審查<br/>Gemini 3.8 Flash]
-        Merge --> EvalSolon[6. eval_solon 邏輯一致性<br/>Gemini 3.8 Flash]
-        Merge --> EvalMuse[7. eval_muse 意圖契合度<br/>ChatGPT Luna]
+        Merge --> EvalAstraea[6. eval_astraea 真實性審查<br/>Gemini 3.8 Flash]
+        Merge --> EvalSolon[7. eval_solon 邏輯一致性<br/>Gemini 3.8 Flash]
+        Merge --> EvalMuse[8. eval_muse 意圖契合度<br/>ChatGPT Luna]
     end
     
-    EvalAstraea --> Consolidate[8. gemini_consolidate 隊長裁決]
+    EvalAstraea --> Consolidate[9. gemini_consolidate 共識加權裁決]
     EvalSolon --> Consolidate
     EvalMuse --> Consolidate
     
     Consolidate --> Route{共識分數 >= 0.6 ?}
     
-    Route -->|及格| Generate[9. generate 推薦生成]
-    Route -->|不及格| Refuse[10. refuse 確定性阻斷]
+    Route -->|及格| Generate[10. generate 推薦生成]
+    Route -->|不及格| Refuse[11. refuse 確定性阻斷]
     
-    Generate --> Learn[11. learn_and_format 知識回填]
+    Generate --> Learn[12. learn_and_format 知識回填]
     Refuse --> Learn
     
     Learn --> END([END])
 ```
+
+### CRAG 評級規則
+
+| 評級 | 條件（本地候選書最高分 `max_score`） | 使用的 context | source_tag | Brave |
+|---|---|---|---|---|
+| `CORRECT` | `>= CRAG_UPPER (0.7)` | 精煉後本地資料 | 【本地知識庫】 | ❌ 不呼叫 |
+| `AMBIGUOUS` | `0.3 ~ 0.7`，或評分器逾時/輸出異常 | 本地 + Web | 【混合模式】 | ✅ |
+| `INCORRECT` | `< CRAG_LOWER (0.3)`，或本地無結果（不呼叫評分器 LLM） | 僅 Web | 【聯網學習模式】 | ✅ |
+
+- **Knowledge Refinement**：單書分數 `< CRAG_DOC_KEEP (0.5)` 的候選會從 context 中剔除，避免雜訊進入 MoE 與生成節點。
+- **學習回填**：只要最終 context 含 Web 資料（`web_used=True`）即觸發；混合模式下與本地書名正規化後相同的作品會被排除，避免重複變體條目。
 
 ---
 
@@ -161,9 +174,10 @@ openroute_KEY=sk-or-v1-...
 
 ```
 Project_Shiori/
-├── main_graph.py          # ⭐️ v2 生產核心：11 節點 LangGraph 狀態機與 Gradio Web UI
+├── main_graph.py          # ⭐️ v2 生產核心：12 節點 LangGraph 狀態機 (含 CRAG) 與 Gradio Web UI
 ├── main.py                # v1 線性 Pipeline（舊版，供演進對照參考）
-├── benchmark_rag.py       # 📊 基準評測工具（20 組標準 Query 量化評估 Harness）
+├── benchmark_rag.py       # 📊 基準評測工具（23 組標準 Query 量化評估 Harness，含 CRAG 路由題）
+├── tests/test_crag.py     # 🧪 CRAG 離線測試（Fake LLM / Brave，免 API Key）
 ├── benchmark_results/     # 歷次評測結果（包含 P50/P95 延遲、Token 與 Markdown 報告）
 ├── data/                  # 本地持久化資料目錄（由 Docker 掛載）
 │   ├── .gitkeep
@@ -195,18 +209,27 @@ class RAGState(TypedDict):
     force_web_search: bool        # 是否略過本地直衝聯網
     
     # [規劃層]
-    plan: Optional[Dict[str, Any]]# 含 normalized_query, book_title_candidates, web_query
+    plan: Optional[Dict[str, Any]]# 含 normalized_query, potential_titles, search_query_web
     
     # [檢索層]
-    local_context: str            # 本地 SQLite + Chroma 檢索結果
+    local_context: str            # 本地 SQLite + Chroma 檢索結果 (經 CRAG 精煉)
+    local_records: Dict[str, str] # 書名 → 本地完整紀錄，供評分器精煉
     web_context: str              # Brave Search API 檢索結果
+
+    # [CRAG 評級層]
+    local_grade: str              # "correct" | "ambiguous" | "incorrect"
+    local_grade_score: float      # 本地候選書最高相關分數
+    web_used: bool                # 最終 context 是否含 Web 資料 (決定是否學習回填)
+
+    # [整合層]
     context_str: str              # 融合後的綜整上下文
+    source_tag: str               # 【本地知識庫】/【混合模式】/【聯網學習模式】
     
     # [評審層 (MoE)]
     eval_astraea_score: float     # 真實性審查分數 (0.0 ~ 1.0)
     eval_solon_score: float       # 邏輯一致性分數 (0.0 ~ 1.0)
     eval_muse_score: float        # 使用者意圖吻合度 (0.0 ~ 1.0)
-    final_consensus_score: float  # 隊長裁決加權總分
+    final_consensus_score: float  # 加權共識總分 (0.3A + 0.4S + 0.3M)
     
     # [產出層]
     bot_msg: str                  # 最終呈現在前端之回應
@@ -237,13 +260,16 @@ class RAGState(TypedDict):
 
 ### 5.3 調整 MoE 評審規則與阻斷門檻
 
-- **共識門檻值 (`CONSENSUS_THRESHOLD`)**：
-  在 `main_graph.py` 第 32 行：
+- **共識門檻值與 CRAG 門檻**（`main_graph.py` 檔頭常數區）：
   ```python
-  CONSENSUS_THRESHOLD = 0.6  # 低於此值將觸發 refuse 節點，確定性阻斷
+  CONSENSUS_THRESHOLD = 0.6    # 低於此值將觸發 refuse 節點，確定性阻斷
+  CRAG_UPPER = 0.7             # 本地最高分 >= 此值 → CORRECT，不聯網
+  CRAG_LOWER = 0.3             # 本地最高分 <  此值 → INCORRECT，改用 Web
+  CRAG_DOC_KEEP = 0.5          # 單書分數低於此值從 context 剔除
+  CRAG_GRADER_TIMEOUT = 15.0   # 評分器硬性逾時
   ```
 - **自訂評審權重**：
-  在 `_node_gemini_consolidate` 節點中調整加權公式（預設為隊長權衡三位專家觀點並產出 0.0~1.0 共識分）。
+  在 `node_gemini_consolidate` 節點中調整加權公式（目前為固定公式 `0.3×Astraea + 0.4×Solon + 0.3×Muse`，不呼叫 LLM）。
 
 ---
 
@@ -255,21 +281,33 @@ class RAGState(TypedDict):
   - 清理末尾集數 (`第01卷`、`Vol.1`) 與版本詞 (`文庫版`、`完全版`)
   - **嚴格保護詞間空白**，確保中英混雜標題不被切碎。
 - **SQLite 結構**：
-  資料表 `light_novels` 包含欄位：`id`, `title`, `description`, `source` (`Native` 原生或 `Learned` 學習), `timestamp`。
+  資料表 `novels` 包含欄位：`title` (主鍵), `genre`, `summary`, `tags`, `source` (`Original` 原生或 `Learned` 學習)。
 
 ---
 
 ### 5.5 執行自動化基準評測 (Benchmark)
 
-本專案內建端對端基準評測腳本 `benchmark_rag.py`，內含 20 組標準 Query（精確書名 5 題、語意模糊 5 題、長尾冷門 3 題、應拒絕題 5 題、邊界極端題 2 題）：
+本專案內建端對端基準評測腳本 `benchmark_rag.py`，內含 23 組標準 Query（精確書名 5 題、語意模糊 5 題、長尾冷門 3 題、應拒絕題 5 題、邊界極端題 2 題、CRAG 路由題 3 題）：
 
 ```bash
 # 執行完整評測套件
 python benchmark_rag.py
+
+# 只驗證 CRAG 路由（是否如預期觸發 / 不觸發 Brave）
+python benchmark_rag.py --category crag
 ```
 評測完成後會自動在 `benchmark_results/` 目錄輸出：
-- 量化指標報告（P50 / P95 延遲、Token 消耗量、應拒絕阻斷率）。
+- 量化指標報告（P50 / P95 延遲、Token 消耗量、應拒絕阻斷率、Brave 呼叫次數與 CRAG 評級分布）。
 - JSON 詳細呼叫記錄與 Markdown 總結圖表。
+
+### 5.6 離線單元測試
+
+`tests/test_crag.py` 以 Fake LLM / Fake Brave / Fake Embedding 取代所有外部 API，在暫存目錄的實體 SQLite + Chroma 上驗證 CRAG 路由與錯誤處理，**不需任何 API Key**：
+
+```bash
+pip install pytest
+python -m pytest tests/ -v
+```
 
 ---
 

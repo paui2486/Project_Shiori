@@ -1,16 +1,18 @@
 """
 Project Shiori 自動化 Benchmark Harness
 =======================================
-針對 main_graph.LangGraphRAG 以固定 20 組 Query 實測並統計：
+針對 main_graph.LangGraphRAG 以固定 23 組 Query (原 20 題 + CRAG 路由 3 題) 實測並統計：
   - P50 / P95 / Mean 端到端延遲，以及各節點平均耗時
   - Token 實際消耗量 (Gemini via LangChain callback + OpenRouter via response.usage)
   - 拒絕阻斷準確率 (應拒絕的 Query 是否被 refuse)
   - 推薦命中率 (應推薦的 Query 是否 pass 且推薦清單含預期作品)
+  - CRAG 路由：Brave 呼叫次數、Web 觸發率、評級分布 (correct / ambiguous / incorrect)
 
 用法：
-  .venv/bin/python benchmark_rag.py            # 全部 20 題
+  .venv/bin/python benchmark_rag.py            # 全部 23 題
   .venv/bin/python benchmark_rag.py --limit 4  # 冒煙測試
   .venv/bin/python benchmark_rag.py --category refuse
+  .venv/bin/python benchmark_rag.py --category crag    # 只驗證 CRAG 路由
 
 設計重點：
   * 只走本地模式 (force_web_search=False) 並將 _learn_and_store 改為 no-op，
@@ -25,7 +27,7 @@ import os
 import statistics
 import threading
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import datetime
 
 from langchain_core.callbacks import BaseCallbackHandler
@@ -61,6 +63,10 @@ BENCHMARK_QUERIES = [
     # E. 邊界：英文 / 極短
     {"cat": "edge", "q": "isekai light novel about a slime", "expect": "recommend", "titles": ["史萊姆"]},
     {"cat": "edge", "q": "吸血鬼", "expect": "recommend", "titles": ["蘿莉吸血鬼"]},
+    # --- CRAG 路由題：web=是否預期觸發 Brave (False 表示 CORRECT 應完全不聯網) ---
+    {"cat": "crag", "q": "推薦 GATE 奇幻自衛隊", "expect": "recommend", "titles": ["GATE"], "web": False},
+    {"cat": "crag", "q": "像 GATE 那樣但舞台在宇宙艦隊的軍事輕小說", "expect": "recommend", "titles": [], "web": True},
+    {"cat": "crag", "q": "2026 年剛出版、以台灣夜市為舞台的美食輕小說", "expect": "recommend", "titles": [], "web": True},
 ]
 
 
@@ -97,6 +103,25 @@ class GeminiUsageHandler(BaseCallbackHandler):
                     self.calls += 1
 
 
+class BraveCallCounter:
+    """包裝 main_graph.brave_search 以統計每題的 Brave 呼叫次數 (CRAG 配額節省指標)。"""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.calls = 0
+        self._orig = main_graph.brave_search
+        main_graph.brave_search = self._wrapped
+
+    def reset(self):
+        with self._lock:
+            self.calls = 0
+
+    def _wrapped(self, *a, **kw):
+        with self._lock:
+            self.calls += 1
+        return self._orig(*a, **kw)
+
+
 class OpenRouterUsageTracker:
     """攔截 requests.post 以統計 OpenRouter (ChatGPT Luna) 的 usage。"""
 
@@ -130,7 +155,7 @@ class OpenRouterUsageTracker:
         return resp
 
 
-def run_one(rag, tracker, item):
+def run_one(rag, tracker, item, brave):
     """執行單題，回傳量測結果 dict。"""
     cb = GeminiUsageHandler()
     # graph config 的 callbacks 不會傳入各節點內自行 invoke 的 chain，
@@ -138,6 +163,7 @@ def run_one(rag, tracker, item):
     main_graph.llm.callbacks = [cb]
     main_graph.evaluator_llm.callbacks = [cb]
     tracker.reset()
+    brave.reset()
     state_in = {"user_input": item["q"], "chat_history": [], "force_web_search": False}
     final, node_times, err = {}, {}, None
     t0 = time.perf_counter()
@@ -167,19 +193,25 @@ def run_one(rag, tracker, item):
     if item["expect"] == "recommend" and item["titles"]:
         hit = any(t.lower() in rt.lower() for t in item["titles"] for rt in rec_titles)
 
-    # 通過判定：refuse 題需被拒絕；recommend 題需通過門檻且命中預期作品
+    # 通過判定：refuse 題需被拒絕；recommend 題需通過門檻且命中預期作品 (未指定預期作品則不檢查命中)
     if err:
         passed = False
     elif item["expect"] == "refuse":
         passed = actual == "refuse"
     else:
-        passed = actual == "recommend" and bool(hit)
+        passed = actual == "recommend" and (hit if item["titles"] else True)
+    # CRAG 路由題：額外檢查是否如預期觸發 / 不觸發 Brave
+    if "web" in item and not err:
+        passed = passed and ((brave.calls > 0) == item["web"])
 
     return {
         "cat": item["cat"], "query": item["q"], "expect": item["expect"], "actual": actual,
         "passed": passed, "hit": hit, "consensus": score,
         "scores": {k: final.get(f"eval_{k}_score") for k in ("astraea", "solon", "muse")},
         "rec_titles": rec_titles, "latency_s": round(latency, 2),
+        "crag": {"grade": final.get("local_grade") or ("force_web" if state_in["force_web_search"] else None),
+                 "max_score": final.get("local_grade_score"), "brave_calls": brave.calls,
+                 "source": final.get("source_tag")},
         "node_times": {k: round(v, 2) for k, v in node_times.items()},
         "tokens": {"gemini_in": gem_in, "gemini_out": gem_out,
                    "openrouter_in": orr["prompt"], "openrouter_out": orr["completion"],
@@ -225,6 +257,11 @@ def summarize(results):
         "by_category": {c: {"n": len(v), "pass": sum(x["passed"] for x in v),
                             "p50": percentile([x["latency_s"] for x in v], 50)} for c, v in by_cat.items()},
         "node_avg_s": {k: statistics.mean(v) for k, v in node_acc.items()},
+        "crag": {
+            "brave_calls": sum(r["crag"]["brave_calls"] for r in results),
+            "web_trigger_rate": sum(r["crag"]["brave_calls"] > 0 for r in results) / n,
+            "grade_dist": dict(Counter(str(r["crag"]["grade"]) for r in results)),
+        },
     }
 
 
@@ -253,16 +290,23 @@ def render_markdown(results, s, stamp):
          "## 四、分類結果\n", "| 類別 | 題數 | 通過 | P50 延遲 |", "|---|---|---|---|"]
     for c, v in s["by_category"].items():
         L.append(f"| {c} | {v['n']} | {v['pass']} | {v['p50']:.2f}s |")
-    L += ["", "## 五、各節點平均耗時 (近似)\n", "| 節點 | 秒 |", "|---|---|"]
+    c = s["crag"]
+    L += ["", "## 五、CRAG 路由與 Brave 配額\n", "| 指標 | 數值 |", "|---|---|",
+          f"| Brave 呼叫總次數 | {c['brave_calls']} / {s['total']} 題 |",
+          f"| Web 觸發率 | {pct(c['web_trigger_rate'])} |",
+          f"| 評級分布 | {', '.join(f'{k}={v}' for k, v in sorted(c['grade_dist'].items()))} |"]
+    L += ["", "## 六、各節點平均耗時 (近似)\n", "| 節點 | 秒 |", "|---|---|"]
     for k, v in sorted(s["node_avg_s"].items(), key=lambda kv: -kv[1]):
         L.append(f"| {k} | {v:.2f} |")
-    L += ["", "## 六、逐題明細\n",
-          "| # | 類別 | Query | 預期 | 實際 | 共識 | A/S/M | 延遲 | 結果 |", "|---|---|---|---|---|---|---|---|---|"]
+    L += ["", "## 七、逐題明細\n",
+          "| # | 類別 | Query | 預期 | 實際 | CRAG | Brave | 共識 | A/S/M | 延遲 | 結果 |",
+          "|---|---|---|---|---|---|---|---|---|---|---|"]
     for i, r in enumerate(results, 1):
         sc = r["scores"]
         asm = "/".join("-" if sc[k] is None else f"{sc[k]:.2f}" for k in ("astraea", "solon", "muse"))
         cons = "-" if r["consensus"] is None else f"{r['consensus']:.2f}"
-        L.append(f"| {i} | {r['cat']} | {r['query']} | {r['expect']} | {r['actual']} | {cons} | {asm} "
+        L.append(f"| {i} | {r['cat']} | {r['query']} | {r['expect']} | {r['actual']} "
+                 f"| {r['crag']['grade'] or '-'} | {r['crag']['brave_calls']} | {cons} | {asm} "
                  f"| {r['latency_s']:.1f}s | {'✅' if r['passed'] else '❌'} |")
     return "\n".join(L) + "\n"
 
@@ -288,15 +332,16 @@ def main():
         items = picked
 
     tracker = OpenRouterUsageTracker()
+    brave = BraveCallCounter()
     rag = LangGraphRAG()
     rag._learn_and_store = lambda books: 0  # 不污染知識庫
 
     results = []
     for idx, item in enumerate(items, 1):
-        r = run_one(rag, tracker, item)
+        r = run_one(rag, tracker, item, brave)
         results.append(r)
         print(f"[{idx}/{len(items)}] {'✅' if r['passed'] else '❌'} {r['cat']:<11} "
-              f"{r['latency_s']:>6.1f}s  共識={r['consensus']}  {r['query']}  {r['error'] or ''}", flush=True)
+              f"{r['latency_s']:>6.1f}s  CRAG={r['crag']['grade']} Brave={r['crag']['brave_calls']}  共識={r['consensus']}  {r['query']}  {r['error'] or ''}", flush=True)
 
     s = summarize(results)
     stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
