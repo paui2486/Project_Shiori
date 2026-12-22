@@ -1,6 +1,6 @@
 # Project Shiori · 後續優化待辦清單 (TODO List)
 
-最後更新日期：2026 年 12 月 21 日  
+最後更新日期：2026 年 12 月 22 日  
 負責人：Paul  
 狀態說明：`[ ]` 待處理 ｜ `[-]` 進行中 ｜ `[x]` 已完成
 
@@ -33,6 +33,8 @@
   - 學習條件改為 `web_used`，混合模式下排除本地既有作品避免重複變體
 - [x] 離線測試 `tests/test_crag.py`（功能 + 錯誤處理）；`benchmark_rag.py` 新增 Brave 呼叫統計與 `crag` 類別
 - [x] 順帶修正 `normalize_book_title` 外層書名號在後綴清除後未剝除之 Bug（如 `《無職轉生》(文庫版) 第1卷`）
+- [x] 書名正規化修正前之舊資料清理工具 `scripts/dedupe_titles.py`（dry-run 預設、自動備份、單一 transaction、可重複執行；`normalize_book_title` 抽出至 `text_utils.py`）
+- [ ] 於本機執行 `python scripts/dedupe_titles.py` 檢視清理計畫，確認後 `--apply`
 - [ ] 以真實 API 執行 `python benchmark_rag.py`，對照 v2.0 基線確認 Brave 配額節省率、延遲與命中率，再微調 `CRAG_UPPER / CRAG_LOWER`
 
 ### 4. [基準評測] 建立自動化 Benchmark 與可量化監控腳本

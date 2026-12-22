@@ -176,14 +176,20 @@ openroute_KEY=sk-or-v1-...
 ```
 Project_Shiori/
 ├── main_graph.py          # ⭐️ v2 生產核心：12 節點 LangGraph 狀態機 (含 CRAG) 與 Gradio Web UI
+├── text_utils.py          # 書名正規化 normalize_book_title 等純文字工具 (無外部 API 相依)
+├── scripts/
+│   └── dedupe_titles.py   # 🧹 舊書名重複資料清理工具 (預設 dry-run，自動備份)
 ├── main.py                # v1 線性 Pipeline（舊版，供演進對照參考）
 ├── benchmark_rag.py       # 📊 基準評測工具（23 組標準 Query 量化評估 Harness，含 CRAG 路由題）
-├── tests/test_crag.py     # 🧪 CRAG 離線測試（Fake LLM / Brave，免 API Key）
+├── tests/                 # 🧪 離線測試（Fake LLM / Brave / Embedding，免 API Key）
+│   ├── test_crag.py       #    CRAG 路由與錯誤處理
+│   └── test_dedupe_titles.py #  資料清理工具
 ├── benchmark_results/     # 歷次評測結果（包含 P50/P95 延遲、Token 與 Markdown 報告）
 ├── data/                  # 本地持久化資料目錄（由 Docker 掛載）
 │   ├── .gitkeep
 │   ├── db/                # SQLite 資料庫（儲存小說中繼資料與學習歷程）
-│   └── chroma/            # Chroma 向量資料庫（gemini-embedding-001 索引）
+│   ├── chroma/            # Chroma 向量資料庫（gemini-embedding-001 索引）
+│   └── backups/           # 資料清理工具的自動備份與報告（不納入 Git）
 ├── Dockerfile             # 容器構建檔 (Python 3.12-slim)
 ├── docker-compose.yml     # 容器編排檔 (端口 7860 / 掛載 ./data)
 ├── requirements.txt       # Python 套件清單 (LangGraph, Gradio, ChromaDB 等)
@@ -329,7 +335,23 @@ GitHub Actions（`.github/workflows/ci.yml`）會在每個 PR 與 `main` 的 pus
   - 若需重置系統至全新狀態：清空 `data/db/` 與 `data/chroma/` 即可。
   - 若需備份資料：直接複製整個 `data/` 目錄。
 
-### Q4: 如何在無外網環境（離線模式）運行？
+### Q4: 資料庫中出現 `《書名》`、`書名 第2卷` 等重複或未正規化的書目怎麼辦？
+- 這是書名正規化修正前（v2.1 之前）由學習回填寫入的舊資料，可用清理工具處理：
+  1. **先停止主程式**（`docker-compose down`），避免 SQLite 鎖定與 Chroma 併發寫入。
+  2. 執行 dry-run，檢視清理計畫（不修改任何資料）：
+     ```bash
+     python scripts/dedupe_titles.py
+     ```
+  3. 確認無誤後實際執行（會先自動備份至 `data/backups/<timestamp>/`）：
+     ```bash
+     python scripts/dedupe_titles.py --apply
+     ```
+  4. 重新啟動主程式，改名書籍的向量索引會由增量同步自動補建，不需手動處理。
+- **處理規則**：只處理 `source='Learned'`；已有乾淨同名資料者刪除、無者改名、多筆變體保留摘要最長者。`Original` 原生資料與「縮寫 vs 全名」（如 `GATE` / `GATE 奇幻自衛隊`）的語意重複僅列出供參考，不自動處理。
+- **還原方式**：停止主程式後，以 `data/backups/<timestamp>/` 內的 `light_novel_offline.db` 覆蓋 `data/db/`、`ln_bge_index/` 覆蓋 `data/chroma/` 即可。
+- **Exit code**：`0` 成功 ｜ `1` 錯誤（未修改任何資料）｜ `2` SQLite 已清理但 Chroma 失敗（排除問題後重跑即可補完）。
+
+### Q5: 如何在無外網環境（離線模式）運行？
 - 系統支援純本地知識庫推薦模式。若關閉「強制聯網」且本地已有足夠資料，系統會優先透過本機 SQLite 雙向包含檢索與 ChromaDB 進行離線向量比對；但由於使用 Gemini 與 OpenRouter 雲端推論，仍需具備基本 API 外網連線能力。
 
 ---
