@@ -41,7 +41,7 @@ jobs:
 
       - name: Byte-compile check
         # 僅編譯核心檔案；main.py / test_groq.py 等舊腳本在 import 時即呼叫外部 API，不納入
-        run: python -m compileall -q main_graph.py benchmark_rag.py tests
+        run: python -m compileall -q main_graph.py text_utils.py benchmark_rag.py scripts tests
 
       - name: Offline tests
         # -s 顯示各節點 [LOG]，失敗時可直接追蹤是哪個節點出錯

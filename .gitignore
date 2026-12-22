@@ -24,6 +24,7 @@ data/chroma/
 data/db/
 data/light_novel.db
 data/hf_cache/
+data/backups/
 *.db
 *.sqlite3
 
