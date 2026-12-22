@@ -1,5 +1,6 @@
 # 🌸 Project Shiori · 進化型輕小說 RAG 推薦系統
 
+[![CI](https://github.com/paui2486/Project_Shiori/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/paui2486/Project_Shiori/actions/workflows/ci.yml)
 [![Python](https://img.shields.io/badge/Python-3.12-blue.svg)](https://www.python.org/)
 [![LangGraph](https://img.shields.io/badge/Framework-LangGraph%20%7C%20LangChain-orange.svg)](https://github.com/langchain-ai/langgraph)
 [![LLM](https://img.shields.io/badge/LLM-Gemini%203.8%20Flash%20%7C%20ChatGPT%20Luna-green.svg)](https://ai.google.dev/)
@@ -186,6 +187,8 @@ Project_Shiori/
 ├── Dockerfile             # 容器構建檔 (Python 3.12-slim)
 ├── docker-compose.yml     # 容器編排檔 (端口 7860 / 掛載 ./data)
 ├── requirements.txt       # Python 套件清單 (LangGraph, Gradio, ChromaDB 等)
+├── requirements-dev.txt   # 開發/測試專用套件 (pytest)
+├── .github/workflows/ci.yml # GitHub Actions：離線測試 CI
 ├── .env.example           # 環境變數範本檔
 ├── .gitignore             # Git 忽略配置（防止 API Key、快取與資料庫外洩）
 ├── AGENTS.md              # Agent 開發規範與自動測試指引
@@ -305,9 +308,11 @@ python benchmark_rag.py --category crag
 `tests/test_crag.py` 以 Fake LLM / Fake Brave / Fake Embedding 取代所有外部 API，在暫存目錄的實體 SQLite + Chroma 上驗證 CRAG 路由與錯誤處理，**不需任何 API Key**：
 
 ```bash
-pip install pytest
+pip install -r requirements-dev.txt
 python -m pytest tests/ -v
 ```
+
+GitHub Actions（`.github/workflows/ci.yml`）會在每個 PR 與 `main` 的 push 自動以 Python 3.12 執行上述測試，不需設定任何 secret。
 
 ---
 

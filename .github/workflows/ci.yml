@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Offline tests (Python 3.12)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      # 測試全部使用 Fake LLM / Brave / Embedding，不需要任何 API Key 或 secret
+      GRADIO_ANALYTICS_ENABLED: "False"
+      ANONYMIZED_TELEMETRY: "False"
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"   # 與 Dockerfile (python:3.12-slim) 一致
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt -r requirements-dev.txt
+
+      - name: Byte-compile check
+        # 僅編譯核心檔案；main.py / test_groq.py 等舊腳本在 import 時即呼叫外部 API，不納入
+        run: python -m compileall -q main_graph.py benchmark_rag.py tests
+
+      - name: Offline tests
+        # -s 顯示各節點 [LOG]，失敗時可直接追蹤是哪個節點出錯
+        run: python -m pytest tests/ -v -s -p no:cacheprovider

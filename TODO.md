@@ -1,6 +1,6 @@
 # Project Shiori · 後續優化待辦清單 (TODO List)
 
-最後更新日期：2026 年 12 月 12 日  
+最後更新日期：2026 年 12 月 21 日  
 負責人：Paul  
 狀態說明：`[ ]` 待處理 ｜ `[-]` 進行中 ｜ `[x]` 已完成
 
@@ -9,9 +9,11 @@
 ## 🎯 近期優先項目 (High Priority)
 
 ### 1. [版本控制] Git 倉庫初始化與 Baseline 封存
-- [ ] 執行 `git init` 初始化本地代碼倉庫
-- [ ] 根據 `.dockerignore` 建立標準 `.gitignore`（嚴格排除 `.env`、`.venv`、`data/`、快取與暫存檔）
-- [ ] 提交 Initial Commit，建立第一版穩定里程碑標籤 (`v2.0-moe-11nodes`)
+- [x] 執行 `git init` 初始化本地代碼倉庫
+- [x] 根據 `.dockerignore` 建立標準 `.gitignore`（嚴格排除 `.env`、`.venv`、`data/`、快取與暫存檔）
+- [x] 提交 Initial Commit，建立第一版穩定里程碑標籤 (`v2.0-moe-11nodes` → `9567370`)
+- [x] CRAG 合併後里程碑標籤 (`v2.1-crag-12nodes` → `9829117`)
+- [x] 建立 GitHub Actions CI（`.github/workflows/ci.yml`）：每個 PR 與 `main` push 自動執行離線測試
 
 ### 2. [資料清洗] 書名正規化正則切詞強固化
 - [x] **問題現況**：`clean_title = re.split(r'\(|（| |特別版|完全版|文庫版', b.title)[0]` 包含半形空白分割，遇到含空格書名（如 `GATE 奇幻自衛隊`）會被誤切為 `GATE`，導致資料庫產生重複變體條目。
