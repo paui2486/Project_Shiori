@@ -185,7 +185,7 @@ def run_one(rag, tracker, item, brave):
 
     score = final.get("final_consensus_score")
     recs = final.get("recommendations", []) or []
-    refused = (err is None) and (score is not None) and (score < CONSENSUS_THRESHOLD)
+    refused = (err is None) and "refuse" in node_times  # 提前攔截的題目沒有共識分數，故以節點判定
     actual = "error" if err else ("refuse" if refused else "recommend")
 
     rec_titles = [str(r.get("title", "")) for r in recs]
@@ -209,7 +209,8 @@ def run_one(rag, tracker, item, brave):
         "passed": passed, "hit": hit, "consensus": score,
         "scores": {k: final.get(f"eval_{k}_score") for k in ("astraea", "solon", "muse")},
         "rec_titles": rec_titles, "latency_s": round(latency, 2),
-        "crag": {"grade": final.get("local_grade") or ("force_web" if state_in["force_web_search"] else None),
+        "refuse_reason": final.get("refuse_reason") or None, "bot_msg": final.get("bot_msg"),
+        "crag": {"grade": final.get("local_grade") or final.get("refuse_reason") or None,
                  "max_score": final.get("local_grade_score"), "brave_calls": brave.calls,
                  "source": final.get("source_tag")},
         "node_times": {k: round(v, 2) for k, v in node_times.items()},

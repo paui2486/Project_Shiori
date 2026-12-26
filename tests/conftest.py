@@ -4,6 +4,9 @@ import os
 import pytest
 
 os.environ.setdefault("ANONYMIZED_TELEMETRY", "False")
+# main_graph 匯入時會初始化 Google 模型，先給假金鑰 (測試不會發出任何網路請求)
+for _key in ("GOOGLE_API_KEY", "BRAVESEARCH_KEY", "openroute_KEY"):
+    os.environ.setdefault(_key, "fake-key-for-offline-test")
 
 
 @pytest.fixture(autouse=True)
