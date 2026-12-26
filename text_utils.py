@@ -6,6 +6,7 @@ Project Shiori 純文字處理工具 (無外部 API 相依)。
 """
 import html
 import re
+import unicodedata
 
 
 def _strip_html(text: str) -> str:
@@ -67,3 +68,28 @@ def normalize_book_title(title: str) -> str:
     t = re.sub(r"\s+", " ", t).strip()
 
     return t or title.strip()
+
+
+def _fold(text: str) -> str:
+    """統一全半形 (NFKC) 與大小寫。"""
+    return unicodedata.normalize("NFKC", text or "").casefold()
+
+
+def title_match_key(title: str) -> str:
+    """書名比對用的鍵值：統一全半形與大小寫，並移除空白、標點與符號。"""
+    return "".join(ch for ch in _fold(title) if ch.isalnum())
+
+
+def title_in_text(title: str, text: str) -> bool:
+    """
+    判斷書名是否真的出現在來源文字中 (忽略全半形、大小寫、空白與標點差異)。
+    純英數書名會檢查單字邊界，避免 'GATE' 誤中 'navigate'、'86' 誤中 '1986'。
+    """
+    key = title_match_key(title)
+    if len(key) < 2:
+        return False
+    if key.isascii():
+        words = re.findall(r"[0-9a-z]+", _fold(title))
+        pattern = r"(?<![0-9a-z])" + r"[\W_]*".join(words) + r"(?![0-9a-z])"
+        return re.search(pattern, _fold(text)) is not None
+    return key in title_match_key(text)

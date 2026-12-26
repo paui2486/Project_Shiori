@@ -60,6 +60,7 @@ flowchart TD
     
     Plan -->|標準查詢| LocalAgent[2. local_agent 本地檢索]
     Plan -->|強制聯網| WebAgent[4. web_agent 聯網檢索]
+    Plan -->|與輕小說/ACG 無關| Refuse
     
     LocalAgent --> Grade[3. grade_local CRAG 檢索品質評級]
     Grade -->|CORRECT 不呼叫 Brave| Merge[5. merge_results 結果融合]
@@ -86,6 +87,14 @@ flowchart TD
     
     Learn --> END([END])
 ```
+
+### 正確性保護
+
+- **範圍攔截**：`plan` 同時判斷需求是否與輕小說/ACG 有關，明確無關時直接拒絕，不檢索也不評審。判斷失敗或不確定時照常處理；勾選「強制聯網」會略過此攔截。
+- **書名查核**：推薦書名必須出現在原始檢索資料中。本地模式查不到即移除；聯網/混合模式標示「⚠️ 未能於來源中查核」，且不寫入知識庫。
+- **拒絕原因 (`refuse_reason`)**：`out_of_scope`（與輕小說無關）、`low_score`（關聯度不足）、`system_error`（評審或搜尋服務異常，提示稍後再試）。
+- **評審 context 額度**：上限 4,000 字；混合模式為本地保留 1,500、Web 保留 2,500，一方未用完時由另一方遞補。
+- **學習失敗隔離**：先寫入 SQLite，再寫入向量庫。向量寫入失敗不影響回覆，下次啟動時自動補建。
 
 ### CRAG 評級規則
 
@@ -183,6 +192,7 @@ Project_Shiori/
 ├── benchmark_rag.py       # 📊 基準評測工具（23 組標準 Query 量化評估 Harness，含 CRAG 路由題）
 ├── tests/                 # 🧪 離線測試（Fake LLM / Brave / Embedding，免 API Key）
 │   ├── test_crag.py       #    CRAG 路由與錯誤處理
+│   ├── test_correctness.py #   範圍攔截、書名查核、系統異常處理
 │   └── test_dedupe_titles.py #  資料清理工具
 ├── benchmark_results/     # 歷次評測結果（包含 P50/P95 延遲、Token 與 Markdown 報告）
 ├── data/                  # 本地持久化資料目錄（由 Docker 掛載）
@@ -218,7 +228,7 @@ class RAGState(TypedDict):
     force_web_search: bool        # 是否略過本地直衝聯網
     
     # [規劃層]
-    plan: Optional[Dict[str, Any]]# 含 normalized_query, potential_titles, search_query_web
+    plan: Optional[Dict[str, Any]]# 含 normalized_query, potential_titles, search_query_web, is_in_scope
     
     # [檢索層]
     local_context: str            # 本地 SQLite + Chroma 檢索結果 (經 CRAG 精煉)
@@ -238,7 +248,8 @@ class RAGState(TypedDict):
     eval_astraea_score: float     # 真實性審查分數 (0.0 ~ 1.0)
     eval_solon_score: float       # 邏輯一致性分數 (0.0 ~ 1.0)
     eval_muse_score: float        # 使用者意圖吻合度 (0.0 ~ 1.0)
-    final_consensus_score: float  # 加權共識總分 (0.3A + 0.4S + 0.3M)
+    final_consensus_score: Optional[float]  # 加權共識總分 (0.3A + 0.4S + 0.3M)，未經評審即拒絕時為 None
+    refuse_reason: str            # "" | "out_of_scope" | "low_score" | "system_error"
     
     # [產出層]
     bot_msg: str                  # 最終呈現在前端之回應

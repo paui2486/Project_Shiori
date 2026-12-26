@@ -1,4 +1,4 @@
-import os, sqlite3, json, re, shutil, html
+import os, sqlite3, json, re, shutil, html, math
 import requests
 import pandas as pd
 import concurrent.futures
@@ -40,6 +40,22 @@ CRAG_UPPER = 0.7
 CRAG_LOWER = 0.3
 CRAG_DOC_KEEP = 0.5          # Knowledge Refinement：單書分數 >= 此值才保留於 context
 CRAG_GRADER_TIMEOUT = 15.0   # 評分器硬性逾時 (秒)
+
+# --- 評審可讀取的 context 字數上限 ---
+# 混合模式下為本地與 Web 各保留額度，避免 Web 資料被排在前面的本地資料擠掉；一方未用完時由另一方遞補
+JUDGE_CONTEXT_LIMIT = 4000
+JUDGE_LOCAL_LIMIT = 1500
+JUDGE_WEB_LIMIT = JUDGE_CONTEXT_LIMIT - JUDGE_LOCAL_LIMIT
+
+LEARN_EMBED_TIMEOUT = 10.0   # 學習回填時寫入向量庫的硬性逾時 (秒)
+
+# --- 來源標籤與拒絕原因 ---
+TAG_LOCAL, TAG_MIXED, TAG_WEB = "【本地知識庫】", "【混合模式】", "【聯網學習模式】"
+REFUSE_OUT_OF_SCOPE = "out_of_scope"   # 問題與輕小說 / ACG 無關
+REFUSE_LOW_SCORE = "low_score"         # 評審判定關聯度不足
+REFUSE_SYSTEM_ERROR = "system_error"   # 評審或搜尋服務異常，無法得出可信結論
+
+# CRAG 評級
 GRADE_CORRECT, GRADE_AMBIGUOUS, GRADE_INCORRECT = "correct", "ambiguous", "incorrect"
 
 # --- 以下開始是 AI 輕小說進化管理系統 ---
@@ -133,7 +149,7 @@ print("✅ Google Embedding API 初始化完成！(純雲端架構，無須大�
 BRAVE_SEARCH_URL = "https://api.search.brave.com/res/v1/web/search"
 
 # 書名正規化與 HTML 清理：見 text_utils.py (re-export 以維持 main_graph.normalize_book_title 介面)
-from text_utils import _strip_html, normalize_book_title  # noqa: E402,F401
+from text_utils import _strip_html, normalize_book_title, title_in_text, title_match_key  # noqa: E402,F401
 
 def brave_search(query: str, count: int = 5, timeout: int = 10) -> str:
     """
@@ -174,6 +190,7 @@ class SearchPlan(BaseModel):
     normalized_query: str = Field(description="用於語義搜尋的關鍵字")
     potential_titles: List[str] = Field(description="提取的作品關鍵字")
     search_query_web: str = Field(description="Google 搜尋指令")
+    is_in_scope: bool = Field(default=True, description="需求是否與輕小說、動漫、漫畫等 ACG 作品有關；不確定時填 true")
 
 class RecommendedBook(BaseModel):
     title: str = Field(description="書名 (精簡版)")
@@ -216,6 +233,7 @@ class RAGState(TypedDict):
     # [檢索層] 並行 Agent 收集到的原始內容
     local_context: str
     web_context: str
+    web_failed: bool  # Brave Search 是否呼叫失敗 (與「查無結果」區分)
     local_seen: set  # 紀錄本地已找到書名，供後續查重或決定是否需要聯網
 
     # [CRAG 評級層] 本地檢索品質評分結果，決定是否觸發 Web Search
@@ -236,7 +254,11 @@ class RAGState(TypedDict):
     eval_solon_reason: str
     eval_muse_score: float     # 趣味性與可讀性 (OpenRouter - ChatGPT Luna)
     eval_muse_reason: str
-    final_consensus_score: float # 隊長 Gemini 加權後的最終共識分數
+    eval_astraea_failed: bool  # 評審是否因逾時/異常而未能給出有效分數 (此時分數以 0.5 代入)
+    eval_solon_failed: bool
+    eval_muse_failed: bool
+    final_consensus_score: Optional[float] # 隊長 Gemini 加權後的最終共識分數 (未經評審即拒絕時為 None)
+    refuse_reason: str  # "" | "out_of_scope" | "low_score" | "system_error"
     
     # [產出層] 最終要呈現給使用者的圖文/推薦清單
     bot_msg: str
@@ -379,23 +401,35 @@ class LangGraphRAG:
         將從網路上新發現、且相關度高的輕小說寫入本地 SQL 與 ChromaDB，
         讓系統的知識庫隨著被詢問的頻率不斷成長。
         """
+        # 1. 先寫入並 commit SQLite：不在 transaction 內等待外部 embedding API
+        docs = []
         conn = sqlite3.connect(self.db_path)
-        c = conn.cursor()
-        new_entries = 0
-        for b in books:
-            clean_title = normalize_book_title(b.title)
-            if b.relevance_score >= 40 and clean_title:
+        try:
+            for b in books:
+                clean_title = normalize_book_title(b.title)
+                if b.relevance_score < 40 or not clean_title:
+                    continue
                 try:
-                    c.execute('INSERT INTO novels (title, genre, summary, tags, source) VALUES (?,?,?,?,?)',
-                              (clean_title, b.genre, b.summary, b.tags, "Learned"))
-                    search_text = f"書名: {clean_title}\n書名: {clean_title}\n摘要: {b.summary}"
-                    self.vector_db.add_documents([Document(page_content=search_text, metadata={"title": clean_title})], ids=[clean_title])
-                    new_entries += 1
+                    conn.execute('INSERT INTO novels (title, genre, summary, tags, source) VALUES (?,?,?,?,?)',
+                                 (clean_title, b.genre, b.summary, b.tags, "Learned"))
                 except sqlite3.IntegrityError:
-                    pass
-        conn.commit()
-        conn.close()
-        return new_entries
+                    continue  # 已存在
+                search_text = f"書名: {clean_title}\n書名: {clean_title}\n摘要: {b.summary}"
+                docs.append(Document(page_content=search_text, metadata={"title": clean_title}))
+            conn.commit()
+        finally:
+            conn.close()
+
+        # 2. 再寫入向量庫：失敗不影響已入庫的書目，下次啟動時由增量同步補建
+        if docs:
+            try:
+                _GLOBAL_EXECUTOR.submit(
+                    self.vector_db.add_documents, docs, ids=[d.metadata["title"] for d in docs]
+                ).result(timeout=LEARN_EMBED_TIMEOUT)
+            except Exception as e:
+                print(f"--- [LOG] 向量寫入失敗或逾時 ({type(e).__name__}: {str(e)[:80]})，"
+                      f"{len(docs)} 本書已存入 SQLite，向量將於下次啟動時補建 ---")
+        return len(docs)
 
     # --- LangGraph Nodes (狀態機節點) ---
     def node_plan(self, state: RAGState):
@@ -408,7 +442,12 @@ class LangGraphRAG:
         try:
             opt_parser = JsonOutputParser(pydantic_object=SearchPlan)
             opt_prompt = ChatPromptTemplate.from_template(
-                "你是一個輕小說檢索專家。請分析使用者需求。\n需求：{user_input}\n{format_instructions}"
+                "你是一個輕小說檢索專家。請分析使用者需求。\n"
+                "同時判斷 is_in_scope：\n"
+                "- 只要使用者可能在找輕小說、動漫、漫畫等作品，就填 true。設定荒謬、描述模糊，或只有一個題材詞（如「吸血鬼」）也填 true。\n"
+                "- 只有明確與作品無關（如詢問天氣、股票、要求撰寫程式碼、無意義亂碼）才填 false。\n"
+                "- 不確定時填 true。\n\n"
+                "需求：{user_input}\n{format_instructions}"
             ).partial(format_instructions=opt_parser.get_format_instructions())
             plan = invoke_with_timeout(
                 opt_prompt | llm | opt_parser, 
@@ -424,6 +463,9 @@ class LangGraphRAG:
             "plan": plan, "recommendations": [], "local_context": "", "web_context": "",
             "local_seen": set(), "local_records": {},
             "local_grade": "", "local_grade_score": 0.0, "local_grade_reason": "", "web_used": False,
+            # 提前拒絕時不會經過 merge / 評審節點，後續節點仍會讀取以下欄位，故先給初始值
+            "web_failed": False, "context_str": "", "source_tag": "",
+            "final_consensus_score": None, "refuse_reason": "",
         }
 
     def node_local_agent(self, state: RAGState):
@@ -474,12 +516,14 @@ class LangGraphRAG:
         plan = state["plan"]
         print(f"🚀 [LOG] [Node: Web Agent] 執行 Brave Search: {plan['search_query_web']}")
         context_str = ""
+        failed = False
         try:
             context_str = brave_search(plan["search_query_web"])
         except Exception as e:
+            failed = True
             print(f"--- [LOG] Brave Search 失敗: {e} ---")
             
-        return {"web_context": context_str}
+        return {"web_context": context_str, "web_failed": failed}
 
     def node_grade_local(self, state: RAGState):
         """
@@ -587,17 +631,17 @@ class LangGraphRAG:
 
         if force_web:
             print("--- [LOG] 決策: 因強制聯網，僅使用 Web Agent 的資料 ---")
-            final_context, source_tag, web_used = web_context, "【聯網學習模式】", True
+            final_context, source_tag, web_used = web_context, TAG_WEB, True
         elif grade == GRADE_CORRECT:
             print("--- [LOG] 決策: CRAG=CORRECT，僅使用精煉後本地資料 (未呼叫 Brave) ---")
-            final_context, source_tag, web_used = local_context, "【本地知識庫】", False
+            final_context, source_tag, web_used = local_context, TAG_LOCAL, False
         elif grade == GRADE_AMBIGUOUS and local_context:
             print("--- [LOG] 決策: CRAG=AMBIGUOUS，融合本地與 Web 資料 ---")
             final_context = f"[本地知識庫資料]\n{local_context}\n\n[聯網搜尋資料]\n{web_context}"
-            source_tag, web_used = "【混合模式】", True
+            source_tag, web_used = TAG_MIXED, True
         else:
             print(f"--- [LOG] 決策: CRAG={grade.upper() or 'N/A'}，使用 Web Agent 的資料 ---")
-            final_context, source_tag, web_used = web_context, "【聯網學習模式】", True
+            final_context, source_tag, web_used = web_context, TAG_WEB, True
 
         return {"context_str": final_context, "source_tag": source_tag, "web_used": web_used}
 
@@ -605,11 +649,54 @@ class LangGraphRAG:
         """
         [條件路由] 計畫節點後的分流。
         CRAG 模式下不再並行呼叫 Web：一般查詢先走本地檢索，經評分器判定後才決定是否聯網；
-        強制聯網則直接走 web_agent。
+        強制聯網則直接走 web_agent。與輕小說 / ACG 無關的問題直接拒絕，不耗用檢索與評審。
         """
         if state["force_web_search"]:
             return "web_agent"
+        if self._is_out_of_scope(state):
+            print("--- [LOG] 決策: 需求與輕小說/ACG 無關，直接拒絕 (未檢索、未評審) ---")
+            return "refuse"
         return "local_agent"
+
+    @staticmethod
+    def _is_out_of_scope(state: RAGState) -> bool:
+        """
+        只有 plan 明確回傳 false 才視為無關；欄位缺漏、型別異常或 plan 失敗時一律放行，避免誤拒。
+        強制聯網時略過攔截，讓被誤判的使用者仍有路可走 (由 Solon / Muse 把關)。
+        """
+        if state.get("force_web_search"):
+            return False
+        flag = (state.get("plan") or {}).get("is_in_scope", True)
+        return flag is False or (isinstance(flag, str) and flag.strip().lower() == "false")
+
+    @staticmethod
+    def _judge_context(state: RAGState) -> str:
+        """組合評審可讀取的 context；混合模式下確保本地與 Web 資料都看得到。"""
+        if state.get("source_tag") != TAG_MIXED:
+            return state["context_str"][:JUDGE_CONTEXT_LIMIT]
+        local, web = state.get("local_context") or "", state.get("web_context") or ""
+        local_part = local[:max(JUDGE_LOCAL_LIMIT, JUDGE_CONTEXT_LIMIT - len(web))]
+        web_part = web[:max(JUDGE_WEB_LIMIT, JUDGE_CONTEXT_LIMIT - len(local))]
+        return f"[本地知識庫資料]\n{local_part}\n\n[聯網搜尋資料]\n{web_part}"
+
+    @staticmethod
+    def _eval_result(name: str, res) -> Dict[str, Any]:
+        """解析評審輸出；沒有有效分數時拋出例外，由各節點視為評審失敗處理。"""
+        if isinstance(res, list) and res:
+            res = res[0]
+        if not isinstance(res, dict):
+            raise ValueError("評審輸出格式錯誤")
+        score = float(res["score"])
+        if not math.isfinite(score):
+            raise ValueError(f"評審分數無效: {score}")
+        return {f"eval_{name}_score": min(max(score, 0.0), 1.0),
+                f"eval_{name}_reason": str(res.get("reason", "")), f"eval_{name}_failed": False}
+
+    @staticmethod
+    def _eval_failure(name: str, e: Exception) -> Dict[str, Any]:
+        print(f"--- [LOG] {name.capitalize()} 評分失敗 (Timeout/Error): {e} ---")
+        return {f"eval_{name}_score": 0.5, f"eval_{name}_reason": f"系統異常: {str(e)[:50]}",
+                f"eval_{name}_failed": True}
 
     # --- [新增] 評審委員會節點們 (Mixture of Experts - MoE 架構) ---
     def node_eval_astraea(self, state: RAGState):
@@ -631,15 +718,12 @@ class LangGraphRAG:
         try:
             res = invoke_with_timeout(
                 prompt | evaluator_llm | parser, 
-                {"content": state["context_str"][:2000]}, 
+                {"content": self._judge_context(state)}, 
                 timeout_seconds=20.0
             )
-            if isinstance(res, list) and len(res) > 0: res = res[0]
-            if not isinstance(res, dict): res = {}
-            return {"eval_astraea_score": res.get("score", 0.0), "eval_astraea_reason": res.get("reason", "解析失敗")}
+            return self._eval_result("astraea", res)
         except Exception as e:
-            print(f"--- [LOG] Astraea 評分失敗 (Timeout/Error): {e} ---")
-            return {"eval_astraea_score": 0.5, "eval_astraea_reason": f"系統異常: {str(e)[:50]}"}
+            return self._eval_failure("astraea", e)
 
     def node_eval_solon(self, state: RAGState):
         """
@@ -653,7 +737,8 @@ class LangGraphRAG:
             "評分指引：\n"
             "1. 只要檢索資料中包含至少一部能確切或高度符合使用者核心需求的作品（即使同時包含其他僅部分相關或泛泛相關的候選作品），即代表檢索成功，應給予及格以上高分 (0.7 ~ 1.0)。\n"
             "2. 只有在檢索出的所有作品皆答非所問、完全無法滿足使用者需求時，才給予低分 (< 0.6)。\n"
-            "3. 請輸出簡要理由（50字以內）與評分。\n\n"
+            "3. 若需求本身與輕小說/ACG 作品無關（例如詢問天氣、股票、要求撰寫程式碼、無意義亂碼），即使檢索資料能回答該問題，也必須給予低分 (0.0 ~ 0.3)。\n"
+            "4. 請輸出簡要理由（50字以內）與評分。\n\n"
             "需求：{user_input}\n檢索資料：\n{content}\n\n{format_instructions}"
         ).partial(format_instructions=parser.get_format_instructions())
         
@@ -662,16 +747,13 @@ class LangGraphRAG:
                 prompt | evaluator_llm | parser, 
                 {
                     "user_input": state["user_input"], 
-                    "content": state["context_str"][:2000]
+                    "content": self._judge_context(state)
                 },
                 timeout_seconds=20.0
             )
-            if isinstance(res, list) and len(res) > 0: res = res[0]
-            if not isinstance(res, dict): res = {}
-            return {"eval_solon_score": res.get("score", 0.0), "eval_solon_reason": res.get("reason", "解析失敗")}
+            return self._eval_result("solon", res)
         except Exception as e:
-            print(f"--- [LOG] Solon 評分失敗 (Timeout/Error): {e} ---")
-            return {"eval_solon_score": 0.5, "eval_solon_reason": f"系統異常: {str(e)[:50]}"}
+            return self._eval_failure("solon", e)
 
     def node_eval_muse(self, state: RAGState):
         """
@@ -696,16 +778,17 @@ class LangGraphRAG:
                 prompt | openrouter_llm | parser, 
                 {
                     "user_input": state["user_input"],
-                    "content": state["context_str"][:2000]
+                    "content": self._judge_context(state)
                 },
                 timeout_seconds=25.0
             )
-            if isinstance(res, list) and len(res) > 0: res = res[0]
-            if not isinstance(res, dict): res = {}
-            return {"eval_muse_score": res.get("score", 0.0), "eval_muse_reason": res.get("reason", "解析失敗")}
+            return self._eval_result("muse", res)
         except Exception as e:
-            print(f"--- [LOG] Muse 評分失敗 (Timeout/Error): {e} ---")
-            return {"eval_muse_score": 0.5, "eval_muse_reason": f"系統異常: {str(e)[:50]}"}
+            return self._eval_failure("muse", e)
+
+    @staticmethod
+    def _weighted_score(astraea: float, solon: float, muse: float) -> float:
+        return (astraea * 0.3) + (solon * 0.4) + (muse * 0.3)
 
     def node_gemini_consolidate(self, state: RAGState):
         """
@@ -719,7 +802,7 @@ class LangGraphRAG:
         m_score = state.get("eval_muse_score", 0.5)
         
         # 加權公式設定 Gemini (Lead): 注重邏輯(40%)，事實(30%)，趣味(30%)
-        final_score = (a_score * 0.3) + (s_score * 0.4) + (m_score * 0.3)
+        final_score = self._weighted_score(a_score, s_score, m_score)
         print(f"👑 [LOG] [Node: Gemini] 委員會結算: Astraea({a_score}) | Solon({s_score}) | Muse({m_score}) => 最終共識分數: {final_score:.2f}")
         
         context_str = state["context_str"]
@@ -753,14 +836,86 @@ class LangGraphRAG:
         [拒絕節點] 確定性 (deterministic) 的拒絕回覆，不呼叫任何 LLM。
         recommendations 固定為空，因此後續 learn_and_format 也不會將任何資料寫入知識庫。
         """
-        score = state["final_consensus_score"]
-        print(f"🚫 [LOG] [Node: Refuse] 共識分數 {score:.2f}，拒絕推薦")
-        bot_msg = (
-            f"抱歉，評審委員會判定目前檢索到的資料與您的需求關聯度不足（共識分數 {score:.2f}），"
-            "為避免推薦不準確的作品，本次不提供推薦。\n"
-            "建議換個描述方式（例如補充題材、角色或劇情關鍵字），或勾選「🌐 強制聯網搜尋」再試一次。"
-        )
-        return {"bot_msg": bot_msg, "recommendations": []}
+        score = state.get("final_consensus_score")
+        if self._is_out_of_scope(state):
+            reason = REFUSE_OUT_OF_SCOPE
+            bot_msg = (
+                "抱歉，我只能協助推薦輕小說與相關 ACG 作品，這個問題看起來不在範圍內。\n"
+                "如果您是在找作品，請補充題材、角色或劇情關鍵字，或勾選「🌐 強制聯網搜尋」再試一次。"
+            )
+        elif self._refusal_is_inconclusive(state):
+            reason = REFUSE_SYSTEM_ERROR
+            bot_msg = "抱歉，評審或搜尋服務暫時異常，這次無法完成推薦。這不代表沒有符合的作品，請稍後再試一次。"
+        else:
+            reason = REFUSE_LOW_SCORE
+            bot_msg = (
+                f"抱歉，評審委員會判定目前檢索到的資料與您的需求關聯度不足（共識分數 {score:.2f}），"
+                "為避免推薦不準確的作品，本次不提供推薦。\n"
+                "建議換個描述方式（例如補充題材、角色或劇情關鍵字），或勾選「🌐 強制聯網搜尋」再試一次。"
+            )
+        score_text = "未評分" if score is None else f"{score:.2f}"
+        print(f"🚫 [LOG] [Node: Refuse] 拒絕推薦 (原因: {reason}，共識分數: {score_text})")
+        return {"bot_msg": bot_msg, "recommendations": [], "refuse_reason": reason}
+
+    def _refusal_is_inconclusive(self, state: RAGState) -> bool:
+        """
+        判斷拒絕是否源自系統異常：
+        1. Brave 失敗且沒有任何本地資料可評；
+        2. 失敗的評審若改給滿分就會及格，代表結果取決於故障，而非真的不相關。
+        """
+        if state.get("web_failed") and not (state.get("local_context") or "").strip():
+            return True
+        names = ("astraea", "solon", "muse")
+        failed = [n for n in names if state.get(f"eval_{n}_failed")]
+        if not failed:
+            return False
+        best = [1.0 if n in failed else state.get(f"eval_{n}_score", 0.0) for n in names]
+        return self._weighted_score(*best) >= CONSENSUS_THRESHOLD
+
+    @staticmethod
+    def _clean_recommendation(raw) -> Optional[Dict[str, Any]]:
+        """整理 LLM 輸出的單本推薦，容忍缺漏欄位；沒有書名者回傳 None。"""
+        if not isinstance(raw, dict) or not str(raw.get("title") or "").strip():
+            return None
+
+        def text(field):
+            v = raw.get(field)
+            return ", ".join(map(str, v)) if isinstance(v, list) else str(v or "").strip()
+
+        m = re.search(r"\d+(?:\.\d+)?", str(raw.get("relevance_score")))
+        return {"title": str(raw["title"]).strip(),
+                **{f: text(f) for f in ("genre", "summary", "tags", "reason")},
+                "relevance_score": min(int(float(m.group())), 100) if m else None}
+
+    def _verify_recommendations(self, state: RAGState, books: List[Dict[str, Any]]):
+        """
+        [書名查核] 確認推薦書名確實出現在原始檢索資料，回傳 (保留清單, 移除書名)。
+        只比對 local_context / web_context，不使用 context_str：後者附有評審理由，同為 LLM 產生的文字。
+          - 本地模式：查不到即移除
+          - 聯網/混合模式：查不到仍保留但標記 verified=False (可能是網頁只寫原文書名)，且不寫入知識庫
+        """
+        local, web = state.get("local_context") or "", state.get("web_context") or ""
+        evidence = f"{local}\n{web}"
+        local_titles = {title_match_key(t): t for t, rec in (state.get("local_records") or {}).items() if rec in local}
+        kept, removed, seen = [], [], set()
+        for b in books:
+            title = normalize_book_title(b["title"])
+            # LLM 可能為本地書名補上副標題 (如「小書痴的下剋上～…～」)，以本地書名為準
+            head = re.split(r"[～~:：—]", title, maxsplit=1)[0]
+            verified = title_in_text(title, evidence)
+            if not verified and title_match_key(head) in local_titles:
+                b, verified = {**b, "title": local_titles[title_match_key(head)]}, True
+            if not verified and not state.get("web_used"):
+                removed.append(b["title"])
+                continue
+            key = title_match_key(b["title"])
+            if key in seen:
+                continue
+            seen.add(key)
+            kept.append({**b, "verified": verified})
+        unverified = [b["title"] for b in kept if not b["verified"]]
+        print(f"--- [LOG] 書名查核: 保留 {len(kept)} 本 | 移除: {removed} | 標示未查核: {unverified} ---")
+        return kept, removed
 
     def node_generate(self, state: RAGState):
         """
@@ -788,13 +943,18 @@ class LangGraphRAG:
                 timeout_seconds=25.0
             )
             
-            if not res["recommendations"]:
+            books = [b for b in map(self._clean_recommendation, res.get("recommendations") or []) if b]
+            books, removed = self._verify_recommendations(state, books)
+            if not books:
                 bot_msg = "抱歉，目前的資料庫與聯網搜尋中找不到足夠相關的作品。"
                 return {"bot_msg": bot_msg, "recommendations": []}
-            else:
-                return {"bot_msg": res["text_content"], "recommendations": res["recommendations"]}
+            intro = str(res.get("text_content") or "").strip()
+            if removed or not intro:
+                intro = "以下是根據檢索資料整理的推薦："  # 原文字可能提到已移除的書，改用固定內容
+            return {"bot_msg": intro, "recommendations": books}
         except Exception as e:
-            return {"bot_msg": f"發生錯誤: {str(e)}", "recommendations": []}
+            print(f"--- [LOG] 生成失敗或逾時 ({type(e).__name__}: {e}) ---")
+            return {"bot_msg": "抱歉，產生推薦時發生異常，請稍後再試一次。", "recommendations": []}
 
     def node_learn_and_format(self, state: RAGState):
         """
@@ -811,15 +971,23 @@ class LangGraphRAG:
         if recommendations and state.get("web_used", False):
             # 混合模式下推薦可能包含本地既有作品 (書名寫法略異)，先排除以免產生重複變體條目
             local_norm = {normalize_book_title(t) for t in (state.get("local_records") or {})}
+            # 只學習書名查核通過且摘要、相關度齊全的作品
             to_learn = [RecommendedBook(**b) for b in recommendations
-                        if normalize_book_title(b["title"]) not in local_norm]
-            count = self._learn_and_store(to_learn) if to_learn else 0
+                        if b.get("verified") and b["summary"] and b["relevance_score"] is not None
+                        and normalize_book_title(b["title"]) not in local_norm]
+            count = 0
+            try:
+                count = self._learn_and_store(to_learn) if to_learn else 0
+            except Exception as e:
+                print(f"--- [LOG] 學習回填失敗 ({type(e).__name__}: {str(e)[:80]})，不影響本次推薦 ---")
             if count > 0: source_tag += f" (已習得 {count} 本新書)"
             
         if recommendations:
             full_msg = f"{source_tag} {bot_msg}\n\n### 📚 推薦列表\n"
             for b in recommendations:
-                full_msg += f"- **{b['title']}** ({b['relevance_score']}%)\n  > *{b['genre']}* | {b['reason']}\n"
+                score = "" if b["relevance_score"] is None else f" ({b['relevance_score']}%)"
+                mark = "" if b.get("verified") else " ⚠️ 未能於來源中查核"
+                full_msg += f"- **{b['title']}**{score}{mark}\n  > *{b['genre']}* | {b['reason']}\n"
         else:
             full_msg = bot_msg
 
@@ -854,11 +1022,11 @@ class LangGraphRAG:
         # 1. 起點 -> Plan
         builder.add_edge(START, "plan")
         
-        # 2. Plan -> [條件路由] 一般查詢走 Local Agent；強制聯網直接走 Web Agent
+        # 2. Plan -> [條件路由] 一般查詢走 Local Agent；強制聯網直接走 Web Agent；無關問題直接拒絕
         builder.add_conditional_edges(
             "plan", 
             self.route_after_plan, 
-            ["local_agent", "web_agent"]
+            ["local_agent", "web_agent", "refuse"]
         )
         
         # 3. [CRAG] Local Agent -> 評分器 -> CORRECT 直達 Merge；AMBIGUOUS / INCORRECT 觸發 Web Agent
