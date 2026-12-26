@@ -1,6 +1,6 @@
 # Project Shiori · 後續優化待辦清單 (TODO List)
 
-最後更新日期：2026 年 12 月 22 日  
+最後更新日期：2026 年 12 月 26 日  
 負責人：Paul  
 狀態說明：`[ ]` 待處理 ｜ `[-]` 進行中 ｜ `[x]` 已完成
 
@@ -34,8 +34,26 @@
 - [x] 離線測試 `tests/test_crag.py`（功能 + 錯誤處理）；`benchmark_rag.py` 新增 Brave 呼叫統計與 `crag` 類別
 - [x] 順帶修正 `normalize_book_title` 外層書名號在後綴清除後未剝除之 Bug（如 `《無職轉生》(文庫版) 第1卷`）
 - [x] 書名正規化修正前之舊資料清理工具 `scripts/dedupe_titles.py`（dry-run 預設、自動備份、單一 transaction、可重複執行；`normalize_book_title` 抽出至 `text_utils.py`）
-- [ ] 於本機執行 `python scripts/dedupe_titles.py` 檢視清理計畫，確認後 `--apply`
-- [ ] 以真實 API 執行 `python benchmark_rag.py`，對照 v2.0 基線確認 Brave 配額節省率、延遲與命中率，再微調 `CRAG_UPPER / CRAG_LOWER`
+- [x] 於本機執行 `python scripts/dedupe_titles.py`：36 筆書目（Learned 16）皆為乾淨狀態，無需 `--apply`；`無職轉生` 與 `無職轉生～蛇足篇～` 為不同作品，兩筆皆保留
+- [x] 以真實 API 執行 `python benchmark_rag.py`，分析見 3.1；結論為 `CRAG_UPPER / CRAG_LOWER` 維持 0.7 / 0.3
+
+#### 3.1 CRAG Benchmark 分析（2026-12-26，`benchmark_20261226_140555`）
+
+同 20 題對照（不含新增的 3 題 `crag`）。10 月數據取自 `benchmark_20261008_101327`，Token 取自 `benchmark_20261008_104938`（10 月唯一有記錄到 Gemini 用量的完整評測）。
+
+| 指標 | 2026-10-08 | 2026-12-26 |
+|---|---|---|
+| Brave 呼叫 | 20 次（舊流程每題必呼叫） | 5 次（-75%） |
+| 推薦命中 | 11/15 | 15/15 |
+| 正確拒絕 | 5/5 | 4/5 |
+| P50 / P95 延遲 | 17.6s / 27.2s | 21.1s / 30.3s |
+| 平均每題 Token | 4,218 | 6,436（+53%） |
+
+- **對照限制**：10 月數據測於 v2.0（10/13）之前，不含 4.1 的評審 Prompt 與逾時修正，因此命中率提升不能全部歸功於 CRAG。當時 15 題推薦題有 9 題 Astraea ≤ 0.5，本次為 0 題。
+- **路由**：3 題 `crag` 的路由全部正確。評分兩極化（≤ 0.2 或 ≥ 0.95，中間僅一題 0.5），門檻小幅調整不影響結果。
+- **延遲**：`grade_local` 平均 4.75s，高於省下的 Brave 約 1s。兩次皆推薦的 11 題平均 22.4s → 21.7s；兩次皆拒絕的 4 題 10.8s → 14.3s。
+- **退步**：「幫我寫一段 Python 快速排序程式碼」以 0.68 通過評審（A 0.00 / S 1.00 / M 0.92），最終未推薦任何書。原因是本地評為 INCORRECT 後改用 Web 資料，Solon 只看資料是否符合需求，未檢查是否屬於輕小說範疇。「台北天氣」同樣 Solon 1.00，總分 0.49。
+- **測試題設計問題**：宇宙艦隊、台灣夜市兩題被拒絕計為失敗，但未曾確認是否真有符合的作品，不能視為系統錯誤。
 
 ### 4. [基準評測] 建立自動化 Benchmark 與可量化監控腳本
 - [x] 設計包含 20 組不同題材/難度/長尾需求的測試 Query 集合（`benchmark_rag.py`：精確書名5／語意5／長尾3／應拒絕5／邊界2）
@@ -56,6 +74,42 @@
 - [x] 全面替換 Groq / NVAPI，改採 OpenRouter `openai/gpt-6-luna` (ChatGPT Luna) 擔任異質評審委員 Muse
 - [x] 主推論與評審 Gemini 模型升級為 `gemini-3.8-flash`
 - [x] 成功通過 OpenRouter 實時打分測試，徹底解決 Groq 403 異常
+
+---
+
+## 🔧 待優化項目 (Backlog)
+
+依建議優先順序排列。
+
+### 6. [正確性] 優先處理
+- [ ] **非輕小說問題攔截**：`plan` 節點順便判斷是否屬於輕小說/ACG 範疇，無關者直接走 `refuse`，不增加 LLM 呼叫；判斷失敗時照原流程走，避免誤拒。本次 5 次 Brave 呼叫全部來自應拒絕題。
+- [ ] **學習回填失敗不應影響回覆**：`_learn_and_store` 只捕捉 `IntegrityError`，embedding API 失敗時例外會中斷整個流程，使用者拿不到已生成的推薦；且呼叫 embedding 期間 SQLite transaction 尚未 commit。
+- [ ] **推薦書名查核**：`generate` 產出的書名目前未比對是否出現在 context，模型自行補上的書名可能被推薦，並在聯網/混合模式寫入知識庫。
+- [ ] **評審截斷檢查**：三位評審只讀 `context_str` 前 2,000 字，混合模式又將本地資料排在前面，Web 內容可能被截掉（待驗證）。
+- [ ] **區分系統異常與查無結果**：評審失敗一律給 0.5，三位皆失敗時必定走 `refuse`，使用者看到的是「關聯度不足」而非系統錯誤。
+
+### 7. [效能] 延遲與成本
+- [ ] **縮短 LLM 節點耗時**：`generate` 7.8s、`plan` 5.3s、`grade_local` 4.8s 為主要耗時，可評估降低 thinking 用量或改用較輕量的模型。
+- [ ] **CORRECT 路徑減少重複評審**：`grade_local` 與 Solon 都在判斷資料是否符合需求，可評估本地評為 CORRECT 時沿用評分器結果。
+- [ ] **相同查詢快取**：重複查詢直接回傳既有結果。
+
+### 8. [Benchmark] 評測可信度
+- [ ] 宇宙艦隊、台灣夜市兩題改為只檢查路由，不檢查推薦或拒絕
+- [ ] 記錄 `bot_msg`，以區分 `generate` 回傳空清單或發生例外
+- [ ] 於 `v2.0-moe-11nodes` 重跑同 20 題，取得只差 CRAG 的對照組
+- [ ] 增加非輕小說問題與本地未收錄作品的題數；目前推薦題的答案幾乎都已在本地知識庫，結果偏樂觀
+
+### 9. [維運] 穩定性與技術債
+- [ ] **SDK 升級**：`langchain-google-genai==2.0.1` 依賴已停止維護的 `google.generativeai`
+- [ ] **逾時執行緒回收**：`invoke_with_timeout` 逾時後底層執行緒仍佔用 `max_workers=16` 的執行緒池
+- [ ] **`chat_history` 就地修改**：`learn_and_format` 直接 append 傳入的 list，應改為回傳新 list
+- [ ] **路徑環境變數**：`.env.example` 的 `DB_PATH` / `CHROMA_PATH` 未被程式讀取，路徑為寫死
+- [ ] **套件清理**：移除未使用的 `groq`、`test_groq.py`、`test_nvid*.py` 與對應環境變數；鎖定 `langgraph` 版本
+- [ ] **Dockerfile PyPI 來源**：由清華大學鏡像改回官方 PyPI
+
+### 10. [功能] 後續方向
+- [ ] **多輪對話**：`plan` 納入近期 `chat_history`，支援「再推薦幾本類似的」這類追問
+- [ ] **混合檢索排序**：關鍵字與向量結果改用 RRF 融合，取代直接串接
 
 ---
 
